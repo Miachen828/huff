@@ -1,0 +1,692 @@
+// Huffman 文件压缩工具
+// 编译：gcc -o huffman.exe huffman.c
+// 用法：
+//   huffman -c input [output.huf]
+//   huffman -d input.huf [output]
+//   huffman -a archive.huf file1 file2 "*.txt"
+//   huffman -x archive.huf [output_dir]
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>       // 用于计时
+#include <io.h>
+#include <sys/stat.h>
+#include <direct.h>
+#include <errno.h>
+
+#define MAX_SYMBOLS 256
+#define MAX_NODES 512
+#define MAX_PATH 260
+#define MAGIC 0x41465548
+
+//`````````````````````位写入/读取`````````````````
+
+// 位写入器 
+typedef struct {
+    FILE *fp;
+    uint8_t buf;
+    int bits;
+} BitWriter;
+
+//位读取器 
+typedef struct {
+    FILE *fp;
+    uint8_t buf;
+    int bits;
+} BitReader;
+
+//初始化位写入器 
+static void bw_init(BitWriter *bw, FILE *fp) {
+    bw->fp = fp;
+    bw->buf = bw->bits = 0;
+}
+
+//向位写入器写入 len 位的 code（高位在前） 
+static void bw_write(BitWriter *bw, uint64_t code, int len) {
+    for (int i = len - 1; i >= 0; i--) {
+        bw->buf = (bw->buf << 1) | ((code >> i) & 1);
+        if (++bw->bits == 8) {
+            fputc(bw->buf, bw->fp);
+            bw->buf = bw->bits = 0;
+        }
+    }
+}
+
+// 刷新位写入器缓冲区（将不足一字节的剩余位写出）
+static void bw_flush(BitWriter *bw) {
+    if (bw->bits) {
+        bw->buf <<= (8 - bw->bits);
+        fputc(bw->buf, bw->fp);
+        bw->buf = bw->bits = 0;
+    }
+}
+
+// 初始化位读取器
+static void br_init(BitReader *br, FILE *fp) {
+    br->fp = fp;
+    br->buf = br->bits = 0;
+}
+
+// 从位读取器中读取一个比特，返回 0/1，EOF 返回 -1
+static int br_read(BitReader *br) {
+    if (br->bits == 0) {
+        int c = fgetc(br->fp);
+        if (c == EOF) return -1;
+        br->buf = (uint8_t)c;
+        br->bits = 8;
+    }
+    return (br->buf >> (--br->bits)) & 1;
+}
+
+//``````````````````哈夫曼上下文`````````````````
+typedef struct {
+    uint8_t lens[MAX_SYMBOLS];       // 每个符号的码长
+    uint64_t codes[MAX_SYMBOLS];     // 每个符号的规范编码
+    int root, node_cnt;
+    struct {
+        int left, right;             // 左右孩子索引，叶子时 -1
+        int ch;                      // 叶子节点对应的原始字节
+    } tree[MAX_NODES];
+} HuffCtx;
+
+//获取文件大小（64位） 
+static int64_t file_size(const char *fn) {
+    struct _stat64 st;
+    return _stat64(fn, &st) ? -1 : st.st_size;
+}
+
+// 构建树，生成码长（修正负索引访问）
+// 先提取符号值再索引 lens，避免负索引问题
+static int build_tree(const uint64_t freq[], uint8_t lens[]) {
+    int nodes = 0, parent[512];
+    uint64_t w[512];
+    int t[512][2];                   // t[n][0], t[n][1] 为左右子节点；<0 表示叶子，值为 ~符号
+    memset(lens, 0, MAX_SYMBOLS);
+
+    // 收集出现过的符号，建立初始叶子节点
+    for (int i = 0; i < MAX_SYMBOLS; i++) {
+        if (freq[i]) {
+            w[nodes]=freq[i];
+            t[nodes][0]=t[nodes][1]=~i;
+            parent[nodes]=-1;
+            nodes++;
+        }
+    }
+    if (!nodes) return 0;             // 无任何数据
+    if (nodes == 1) {
+        int sym = ~t[0][0];           // 提取符号值
+        lens[sym] = 1;
+        return 1;
+    }
+    int leaves = nodes;
+
+    // 构建哈夫曼树
+    for (int i = 0; i < leaves - 1; i++) {
+        int a = -1, b = -1;
+        for (int j = 0; j < nodes; j++) {
+            if (parent[j] != -1) continue;
+            if (a==-1 || w[j]<w[a]) {
+                b=a; a=j;
+            } else if (b==-1 || w[j]<w[b]) b=j;
+        }
+        w[nodes] = w[a] + w[b];
+        t[nodes][0]=a; t[nodes][1]=b;
+        parent[a]=parent[b]=nodes;
+        parent[nodes]=-1;
+        nodes++;
+    }
+
+    // 后序遍历计算码长
+    int stack[512], depth[512], top=1;
+    stack[0]=nodes-1; depth[0]=0;
+    while (top) {
+        top--;
+        int n=stack[top], d=depth[top];
+        if (t[n][0] < 0) {            // 叶子节点
+            int sym = ~t[n][0];       // 提取符号值
+            lens[sym] = (uint8_t)d;
+        } else {
+            if (top+2 >= 512) return 0;
+            stack[top]=t[n][1]; depth[top++]=d+1;
+            stack[top]=t[n][0]; depth[top++]=d+1;
+        }
+    }
+    return nodes;
+}
+
+// 规范编码 + 解码树
+// 根据码长生成规范编码，并构建解码树
+static int build_canonical(HuffCtx *ctx) {
+    memset(ctx->codes, 0, sizeof(ctx->codes));
+    for (int i=0; i<MAX_NODES; i++)
+        ctx->tree[i].left=ctx->tree[i].right=ctx->tree[i].ch=-1;
+    int max=0, cnt[512]={0};
+    uint64_t next[512]={0};
+
+    // 统计各码长的符号个数
+    for (int i=0; i<MAX_SYMBOLS; i++) {
+        int l=ctx->lens[i];
+        if (!l) continue;
+        if (l>=512) return 0;
+        cnt[l]++;
+        if (l>max) max=l;
+    }
+
+    // 计算各码长的起始规范编码
+    uint64_t c=0;
+    for (int b=1; b<=max; b++) {
+        c=(c+cnt[b-1])<<1;
+        next[b]=c;
+    }
+
+    // 分配规范编码
+    for (int i=0; i<MAX_SYMBOLS; i++) {
+        int l=ctx->lens[i];
+        if (l) ctx->codes[i]=next[l]++;
+    }
+
+    // 构建解码树
+    ctx->node_cnt=1;
+    ctx->root=0;
+    for (int s=0; s<MAX_SYMBOLS; s++) {
+        int l=ctx->lens[s];
+        if (!l) continue;
+        int cur=0;
+        uint64_t code=ctx->codes[s];
+        for (int i=l-1; i>=0; i--) {
+            int bit=(code>>i)&1;
+            int *ch = bit ? &ctx->tree[cur].right : &ctx->tree[cur].left;
+            if (*ch==-1) {
+                if (ctx->node_cnt>=MAX_NODES) return 0;
+                *ch=ctx->node_cnt++;
+                ctx->tree[*ch].left=ctx->tree[*ch].right=ctx->tree[*ch].ch=-1;
+            }
+            cur=*ch;
+        }
+        ctx->tree[cur].ch=s;           // 叶子节点记录原始字节
+    }
+    return 1;
+}
+//``````````````````解码公共部分````````````````````
+// 使用哈夫曼解码树解码原始字节流
+static int decode_stream(BitReader *br, FILE *out, HuffCtx *ctx, uint64_t size) {
+    int n = ctx->root;
+    uint64_t w=0;
+    while (w < size) {
+        int b = br_read(br);
+        if (b<0) return 0;
+        n = b ? ctx->tree[n].right : ctx->tree[n].left;
+        if (n<0 || n>=ctx->node_cnt) return 0;
+        // 到达叶子节点，输出一个字节
+        if (ctx->tree[n].left==-1 && ctx->tree[n].right==-1) {
+            fputc(ctx->tree[n].ch, out);
+            w++;
+            n=ctx->root;               // 回到根节点解码下一个符号
+        }
+    }
+    return w==size;
+}
+//单文件流式压缩
+// 压缩单个文件，新增输出耗时与压缩比（小数形式）
+static int compress_file_stream(const char *in, const char *out) {
+    clock_t start = clock();                     // 开始计时
+    FILE *fi = fopen(in, "rb");
+    if (!fi) return 0;
+
+    // 频率统计
+    uint64_t freq[MAX_SYMBOLS]={0};
+    int ch;
+    while ((ch=fgetc(fi))!=EOF) freq[(uint8_t)ch]++;
+    uint8_t lens[MAX_SYMBOLS];
+    int ok = build_tree(freq, lens);
+    rewind(fi);
+
+    HuffCtx ctx;
+    memcpy(ctx.lens, lens, sizeof(lens));
+
+    // 空文件：直接写入全零头部，然后成功
+    if (ok == 0) {
+        fclose(fi);
+        FILE *fo = fopen(out, "wb");
+        if (!fo) return 0;
+        uint64_t zero = 0;
+        fwrite(lens, 1, 256, fo);   // lens 全0
+        fwrite(&zero, 8, 1, fo);    // 原始大小 = 0
+        fwrite(&zero, 8, 1, fo);    // 压缩大小 = 0
+        fclose(fo);
+
+        // 输出空文件统计信息
+        clock_t end = clock();
+        printf("压缩完成: %s -> %s\n", in, out);
+        printf("原始大小: 0 字节, 压缩后: 0 字节, 压缩比: N/A (空文件)\n");
+        printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+        return 1;
+    }
+
+    if (!build_canonical(&ctx)) {
+        fclose(fi);
+        return 0;
+    }
+
+    FILE *fo = fopen(out, "wb");
+    if (!fo) { fclose(fi); return 0; }
+
+    // 写入文件头：256 字节码长 + 8 字节原始大小 + 8 字节压缩大小（占位）
+    fwrite(ctx.lens, 1, 256, fo);
+    int64_t orig = file_size(in);
+    fwrite(&orig, 8, 1, fo);
+    int64_t pos = _ftelli64(fo);       // 记录压缩大小字段位置
+    uint64_t comp=0;
+    fwrite(&comp, 8, 1, fo);
+
+    // 压缩并写入数据
+    BitWriter bw;
+    bw_init(&bw, fo);
+    while ((ch=fgetc(fi))!=EOF)
+        bw_write(&bw, ctx.codes[(uint8_t)ch], ctx.lens[(uint8_t)ch]);
+    bw_flush(&bw);
+    fclose(fi);
+
+    // 回填实际压缩数据大小
+    int64_t end_pos = _ftelli64(fo);
+    comp = (uint64_t)(end_pos - 256 - 16);
+    _fseeki64(fo, pos, SEEK_SET);
+    fwrite(&comp, 8, 1, fo);
+    fclose(fo);
+
+    // 输出压缩统计信息（改为压缩比：原始大小 / 压缩后大小）
+    clock_t end = clock();
+    printf("压缩完成: %s -> %s\n", in, out);
+    printf("原始大小: %lld 字节, 压缩后: %llu 字节\n", (long long)orig, (unsigned long long)comp);
+    if (orig > 0) {
+        printf("压缩比: %.2f\n", (double)orig / comp);
+    } else {
+        printf("压缩比: N/A\n");
+    }
+    printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+    return 1;
+}
+
+// 单文件解压
+// 解压单个 .huf 文件，新增输出耗时
+static int decompress_file_stream(const char *in, const char *out) {
+    clock_t start = clock();                     // 开始计时
+    FILE *fi = fopen(in, "rb");
+    if (!fi) return 0;
+
+    uint8_t lens[256];
+    uint64_t orig, comp;
+    // 读取头部
+    if (fread(lens,1,256,fi)!=256 || fread(&orig,8,1,fi)!=1 || fread(&comp,8,1,fi)!=1) {
+        fclose(fi);
+        return 0;
+    }
+    // 原始大小为 0，直接创建空输出文件
+    if (orig == 0) {
+        fclose(fi);
+        FILE *f=fopen(out,"wb");
+        if(f) fclose(f);
+        // 输出空文件解压统计
+        clock_t end = clock();
+        printf("解压完成: %s -> %s\n", in, out);
+        printf("原始压缩块大小: %llu 字节, 解压后: 0 字节 (空文件)\n", (unsigned long long)comp);
+        printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+        return 1;
+    }
+    // 重建解码上下文
+    HuffCtx ctx;
+    for (int i=0;i<256;i++) ctx.lens[i]=lens[i];
+    if (!build_canonical(&ctx)) { fclose(fi); return 0; }
+
+    FILE *fo = fopen(out, "wb");
+    if (!fo) { fclose(fi); return 0; }
+
+    BitReader br;
+    br_init(&br, fi);
+    int ok = decode_stream(&br, fo, &ctx, orig);
+    fclose(fi);
+    fclose(fo);
+
+    if (!ok) {
+        remove(out);
+        printf("解压失败: %s\n", in);
+        return 0;
+    }
+
+    // 输出解压统计信息
+    clock_t end = clock();
+    printf("解压完成: %s -> %s\n", in, out);
+    printf("压缩包大小: %llu 字节, 解压后大小: %llu 字节\n", (unsigned long long)comp, (unsigned long long)orig);
+    printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+    return 1;
+}
+
+// `````````````````通配符 / 目录 ``````````````````````
+// 展开通配符，返回动态分配的文件名数组
+// 修正内存分配失败处理
+static char** expand_wildcards(const char *pat, int *cnt) {
+    char dir[MAX_PATH]="";
+    const char *s=strrchr(pat,'/'), *b=strrchr(pat,'\\');
+    const char *sep = (b>s)?b:s;
+    if (sep) {
+        memcpy(dir, pat, sep-pat+1);
+        dir[sep-pat+1]=0;
+    }
+
+    struct _finddata_t fd;
+    intptr_t h=_findfirst(pat,&fd);
+    if (h==-1) {
+        *cnt=0;
+        return NULL;
+    }
+
+    char **list=NULL;
+    *cnt=0;
+    do {
+        if (!(fd.attrib & _A_SUBDIR)) {    // 跳过子目录
+            char full[MAX_PATH];
+            snprintf(full,sizeof(full),"%s%s",dir,fd.name);
+            // 动态扩容，并检查内存分配是否成功
+            char **newlist = realloc(list, (*cnt+1)*sizeof(char*));
+            if (!newlist) {
+                for (int i=0; i<*cnt; i++) free(list[i]);
+                free(list);
+                _findclose(h);
+                *cnt=0;
+                return NULL;
+            }
+            list = newlist;
+            list[*cnt]=_strdup(full);
+            if (!list[*cnt]) {
+                for (int i=0; i<*cnt; i++) free(list[i]);
+                free(list);
+                _findclose(h);
+                *cnt=0;
+                return NULL;
+            }
+            (*cnt)++;
+        }
+    } while (_findnext(h,&fd)==0);
+    _findclose(h);
+    return list;
+}
+
+// 递归创建目录（类似 mkdir -p）
+static int mkdirs(const char *path) {
+    if (!path||!*path) return 1;
+    char tmp[MAX_PATH];
+    strncpy(tmp,path,MAX_PATH-1);
+    tmp[MAX_PATH-1]=0;
+
+    // 去除末尾斜杠
+    size_t len=strlen(tmp);
+    while(len&&(tmp[len-1]=='/'||tmp[len-1]=='\\')) tmp[--len]=0;
+    if (!len) return 1;
+
+    // 跳过盘符
+    char *p=(len>=2&&tmp[1]==':')?tmp+2:tmp;
+    for (;*p;p++) {
+        if (*p=='/'||*p=='\\') {
+            char c=*p;
+            *p=0;
+            if(_mkdir(tmp)&&errno!=EEXIST) return 0;
+            *p=c;
+        }
+    }
+    return _mkdir(tmp)==0||errno==EEXIST;
+}
+
+// `````````````````多文件归档压缩 ````````````````````
+// 将多个文件压缩到一个归档中，输出整体压缩比（小数形式）与耗时
+void compress_archive(const char *arc, char **files, int n) {
+    clock_t start = clock();                     // 开始计时
+
+    FILE *fout=fopen(arc,"wb");
+    if(!fout) return;
+
+    // 写入魔数和文件计数占位
+    fwrite(&(unsigned){MAGIC},4,1,fout);
+    int64_t cnt_pos=_ftelli64(fout);
+    unsigned cnt=0;
+    fwrite(&cnt,4,1,fout);
+
+    uint64_t total_orig = 0, total_comp = 0;   // 统计所有文件的总大小
+
+    for (int i=0;i<n;i++) {
+        FILE *fi=fopen(files[i],"rb");
+        if(!fi){
+            fprintf(stderr,"跳过: %s\n",files[i]);
+            continue;
+        }
+        // 频率统计
+        uint64_t freq[MAX_SYMBOLS]={0};
+        int c;
+        while((c=fgetc(fi))!=EOF) freq[(uint8_t)c]++;
+        rewind(fi);
+
+        uint8_t lens[MAX_SYMBOLS];
+        int ok = build_tree(freq,lens);
+        HuffCtx ctx;
+        memcpy(ctx.lens,lens,sizeof(lens));
+
+        size_t nl=strlen(files[i]);
+        if(nl>65535) { fclose(fi); continue; }
+        uint16_t nlen=(uint16_t)nl;
+        int64_t orig=file_size(files[i]);
+        total_orig += orig;      // 累加原始大小
+        // 空文件：写入一个空的压缩块（码长全0，压缩大小0）
+        if (ok == 0) {
+            fclose(fi);
+            uint64_t zero = 0;
+            fwrite(&nlen,2,1,fout);
+            fwrite(files[i],1,nl,fout);
+            fwrite(&orig,8,1,fout);   // orig = 0
+            fwrite(lens,1,256,fout);  // 全0码长
+            fwrite(&zero,8,1,fout);   // 压缩大小 = 0
+            cnt++;
+            continue;
+        }
+
+        if (!build_canonical(&ctx)) { fclose(fi); continue; }
+
+        // 写入文件块头：2字节名长 + 文件名 + 8字节原始大小 + 256字节码长 + 8字节压缩大小(占位)
+        fwrite(&nlen,2,1,fout);
+        fwrite(files[i],1,nl,fout);
+        fwrite(&orig,8,1,fout);
+        fwrite(ctx.lens,1,256,fout);
+
+        int64_t cp=_ftelli64(fout);
+        uint64_t cs=0;
+        fwrite(&cs,8,1,fout);
+
+        // 压缩数据写入
+        BitWriter bw;
+        bw_init(&bw,fout);
+        while((c=fgetc(fi))!=EOF)
+            bw_write(&bw,ctx.codes[(uint8_t)c],ctx.lens[(uint8_t)c]);
+        bw_flush(&bw);
+        fclose(fi);
+        // 回填压缩大小并累加总压缩大小（块头开销也算进压缩后大小）
+        int64_t ep=_ftelli64(fout);
+        cs=(uint64_t)(ep-cp-8);
+        total_comp += cs + 2 + nl + 8 + 256 + 8;
+        _fseeki64(fout,cp,SEEK_SET);
+        fwrite(&cs,8,1,fout);
+        _fseeki64(fout,0,SEEK_END);
+        cnt++;
+    }
+    // 加上归档文件自己的头部 (magic + count = 8 字节)
+    total_comp += 8;
+    // 回填文件计数
+    _fseeki64(fout,cnt_pos,SEEK_SET);
+    fwrite(&cnt,4,1,fout);
+    fclose(fout);
+    // 输出归档统计信息（改为整体压缩比 = 原始总大小 / 压缩后总大小）
+    clock_t end = clock();
+    printf("归档完成: %s (%u 文件)\n", arc, cnt);
+    printf("原始总大小: %llu 字节, 压缩后总大小: %llu 字节\n",
+           (unsigned long long)total_orig, (unsigned long long)total_comp);
+    if (total_orig > 0) {
+        printf("整体压缩比: %.2f\n", (double)total_orig / total_comp);
+    } else {
+        printf("整体压缩比: N/A\n");
+    }
+    printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+}
+// `````````````````多文件解压 ````````````````````
+// 解压归档文件到指定目录，输出整体大小与耗时
+void decompress_archive(const char *arc, const char *outdir) {
+    clock_t start = clock();                     // 开始计时
+
+    FILE *fi=fopen(arc,"rb");
+    if(!fi) return;
+
+    unsigned magic;
+    unsigned cnt;
+    if (fread(&magic,4,1,fi)!=1||magic!=MAGIC||fread(&cnt,4,1,fi)!=1) {
+        fclose(fi);
+        return;
+    }
+    uint64_t total_orig = 0, total_comp = 0;     // 统计总大小
+    total_comp += 8; // 头部8字节
+    for (unsigned i=0;i<cnt;i++) {
+        uint16_t nl;
+        if(fread(&nl,2,1,fi)!=1) break;
+        char *fn=malloc(nl+1);
+        if(!fn) break;
+        if(fread(fn,1,nl,fi)!=nl) { free(fn); break; }
+        fn[nl]=0;
+        // 安全检查：拒绝包含 ".." 或绝对路径的文件名
+        if (strstr(fn,"..")||fn[0]=='/'||fn[0]=='\\'||(nl>=2&&fn[1]==':')) {
+            fprintf(stderr,"跳过不安全: %s\n",fn);
+            free(fn);
+            uint64_t o,c;
+            fread(&o,8,1,fi);
+            fseek(fi,256,SEEK_CUR);
+            fread(&c,8,1,fi);
+            total_comp += 2 + nl + 8 + 256 + 8 + c;
+            _fseeki64(fi,c,SEEK_CUR);
+            continue;
+        }
+        uint64_t orig, comp;
+        if (fread(&orig,8,1,fi)!=1) { free(fn); break; }
+        uint8_t lens[256];
+        if (fread(lens,1,256,fi)!=256) { free(fn); break; }
+        if (fread(&comp,8,1,fi)!=1) { free(fn); break; }
+
+        total_orig += orig;
+        total_comp += 2 + nl + 8 + 256 + 8 + comp;
+        // 空文件解压：orig==0 直接创建空文件
+        if (orig == 0) {
+            char out[MAX_PATH];
+            snprintf(out,sizeof(out),"%s/%s",outdir?outdir:".",fn);
+            char *sep=strrchr(out,'/'), *bs=strrchr(out,'\\');
+            if(bs>sep) sep=bs;
+            if (sep) {
+                *sep=0;
+                mkdirs(out);
+                *sep='/';
+            }
+            FILE *fo=fopen(out,"wb");
+            if(fo) fclose(fo);
+            printf("解压: %s (空文件)\n",out);
+            free(fn);
+            continue;
+        }
+        // 重建解码上下文
+        HuffCtx ctx;
+        for(int j=0;j<256;j++) ctx.lens[j]=lens[j];
+        if (!build_canonical(&ctx)) {
+            free(fn);
+            _fseeki64(fi,comp,SEEK_CUR);
+            continue;
+        }
+        // 构造输出路径并创建父目录
+        char out[MAX_PATH];
+        snprintf(out,sizeof(out),"%s/%s",outdir?outdir:".",fn);
+        char *sep=strrchr(out,'/'), *bs=strrchr(out,'\\');
+        if(bs>sep) sep=bs;
+        if (sep) {
+            *sep=0;
+            mkdirs(out);
+            *sep='/';
+        }
+        FILE *fo=fopen(out,"wb");
+        if(!fo) {
+            free(fn);
+            _fseeki64(fi,comp,SEEK_CUR);
+            continue;
+        }
+        BitReader br;
+        br_init(&br,fi);
+        int ok = decode_stream(&br, fo, &ctx, orig);
+        fclose(fo);
+        if (!ok) {
+            fprintf(stderr,"解压失败: %s\n",fn);
+            remove(out);
+        } else printf("解压: %s\n",out);
+        free(fn);
+    }
+    fclose(fi);
+    // 输出解压统计信息
+    clock_t end = clock();
+    printf("归档解压完成\n");
+    printf("压缩包总大小: %llu 字节, 解压后总大小: %llu 字节\n",
+           (unsigned long long)total_comp, (unsigned long long)total_orig);
+    printf("耗时: %.3f 秒\n", (double)(end - start) / CLOCKS_PER_SEC);
+}
+
+// `````````````````主程序`````````````````
+int main(int argc, char *argv[]) {
+    if (argc<3) {
+        printf("用法: %s -c/d/a/x ...\n",argv[0]);
+        return 1;
+    }
+    // 单文件压缩
+    if (!strcmp(argv[1],"-c")) {
+        char out[MAX_PATH]="";
+        if (argc>=4) snprintf(out,sizeof(out),"%s",argv[3]);
+        else snprintf(out,sizeof(out),"%s.huf",argv[2]);
+        compress_file_stream(argv[2],out);
+    }
+    // 单文件解压
+    else if (!strcmp(argv[1],"-d")) {
+        char out[MAX_PATH]="";
+        if (argc>=4) snprintf(out,sizeof(out),"%s",argv[3]);
+        else {
+            snprintf(out,sizeof(out),"%s",argv[2]);
+            char *dot=strrchr(out,'.');
+            if(dot&&!strcmp(dot,".huf")) *dot=0;       // 去掉 .huf 后缀
+            else strncat(out,".out",sizeof(out)-strlen(out)-1);
+        }
+        decompress_file_stream(argv[2],out);
+    }
+    // 多文件归档压缩
+    else if (!strcmp(argv[1],"-a")) {
+        if (argc<4) return 1;
+        char **list=NULL;
+        int total=0;
+        for (int i=3;i<argc;i++) {
+            int cnt;
+            char **exp=expand_wildcards(argv[i],&cnt);
+            if (!cnt) {
+                // 无匹配文件，保留原始输入
+                list=realloc(list,(total+1)*sizeof(char*));
+                list[total++]=_strdup(argv[i]);
+            } else {
+                list=realloc(list,(total+cnt)*sizeof(char*));
+                for (int j=0;j<cnt;j++) list[total++]=exp[j];
+                free(exp);
+            }
+        }
+        if (total) compress_archive(argv[2],list,total);
+        for (int i=0;i<total;i++) free(list[i]);
+        free(list);
+    }
+    // 多文件归档解压
+    else if (!strcmp(argv[1],"-x")) {
+        decompress_archive(argv[2], argc>=4?argv[3]:".");
+    }
+    return 0;
+}
